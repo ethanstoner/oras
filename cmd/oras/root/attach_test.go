@@ -37,6 +37,7 @@ import (
 
 	"oras.land/oras/cmd/oras/internal/display/displaytest"
 	"oras.land/oras/cmd/oras/internal/option"
+	"oras.land/oras/internal/descriptor"
 )
 
 func Test_attachCmd_configAndPlatformMutuallyExclusive(t *testing.T) {
@@ -535,6 +536,62 @@ func Test_attachCmd_configOnly(t *testing.T) {
 	}
 	if got, want := string(configBytes), `{"foo":"bar"}`; got != want {
 		t.Errorf("config = %s, want %s", got, want)
+	}
+}
+
+func Test_attachCmd_subjectWithoutLayoutAnnotations(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	t.Setenv("SOURCE_DATE_EPOCH", "1700000000")
+
+	// tag the subject twice in an OCI image layout, which stores each tag as
+	// an annotation of the descriptor in index.json
+	layoutDir := filepath.Join(tmpDir, "layout")
+	store, err := oci.New(layoutDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, "application/example", oras.PackManifestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"v1", "localhost:5000/hello:v1"} {
+		if err := store.Tag(ctx, subject, tag); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	want := descriptor.Plain(subject)
+	var manifests []string
+	for _, reference := range []string{"v1", "localhost:5000/hello:v1", subject.Digest.String()} {
+		cmd := attachCmd()
+		cmd.SetContext(ctx)
+		cmd.SetArgs([]string{
+			"--oci-layout-path", layoutDir,
+			"--artifact-type", "doc/example",
+			"--annotation", "foo=bar",
+			"--export-manifest", "manifest.json",
+			reference,
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute() with %q error = %v", reference, err)
+		}
+		manifestBytes, err := os.ReadFile("manifest.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var manifest ocispec.Manifest
+		if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		if manifest.Subject == nil || !reflect.DeepEqual(*manifest.Subject, want) {
+			t.Errorf("subject with %q = %v, want %v", reference, manifest.Subject, want)
+		}
+		manifests = append(manifests, string(manifestBytes))
+	}
+	if manifests[0] != manifests[1] || manifests[0] != manifests[2] {
+		t.Errorf("manifests differ by how the subject is referenced: %q", manifests)
 	}
 }
 

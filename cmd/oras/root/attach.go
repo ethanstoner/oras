@@ -34,6 +34,7 @@ import (
 	oerrors "oras.land/oras/cmd/oras/internal/errors"
 	"oras.land/oras/cmd/oras/internal/fileref"
 	"oras.land/oras/cmd/oras/internal/option"
+	"oras.land/oras/internal/descriptor"
 	"oras.land/oras/internal/graph"
 	"oras.land/oras/internal/registryutil"
 )
@@ -147,6 +148,10 @@ func attachCmd() *cobra.Command {
 // buildAttachPackOpts assembles a PackManifestOptions from the resolved
 // attach options, subject descriptor, and layer descriptors.
 func buildAttachPackOpts(opts *attachOptions, subject ocispec.Descriptor, descs []ocispec.Descriptor) oras.PackManifestOptions {
+	// The subject resolved from an OCI image layout is the entry of index.json,
+	// which is annotated with the tag. Leave that out, so that the manifest is
+	// the same however the subject is referenced.
+	subject = descriptor.Plain(subject)
 	return oras.PackManifestOptions{
 		Subject:             &subject,
 		ConfigAnnotations:   opts.Annotations[option.AnnotationConfig],
