@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -247,6 +248,33 @@ func Test_backupRestore_referrerOnIndexManifest(t *testing.T) {
 			assertReferrers(t, stores["localhost:6000/ns/a"], index, indexReferrers...)
 		})
 	}
+}
+
+func Test_backupRestore_referrerOnNestedIndexManifest(t *testing.T) {
+	repo := memory.New()
+	manifest := packTestManifest(t, repo, "application/example", nil)
+	nested := pushTestIndex(t, repo, manifest)
+	root := pushTestIndex(t, repo, nested)
+	if err := repo.Tag(context.Background(), root, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	signature := packTestManifest(t, repo, "application/vnd.example.sig", &manifest)
+
+	const ref = "localhost:5000/a:v1"
+	layout, backupCounts := backupTestRepositoriesWithCounts(t, true, []backupSource{
+		{repository: "localhost:5000/a", tags: []string{"v1"}},
+	}, map[string]oras.GraphTarget{"localhost:5000/a": repo})
+	if got := backupCounts["v1"]; !slices.Equal(got, []int{1}) {
+		t.Errorf("backup referrer counts = %v, want [1]", backupCounts)
+	}
+	stores, _, restoreCounts, err := restoreTestLayoutWithCounts(t, layout, "localhost:6000/ns", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restoreCounts[ref]; !slices.Equal(got, []int{1}) {
+		t.Errorf("restore referrer counts = %v, want [1]", restoreCounts)
+	}
+	assertReferrers(t, stores["localhost:6000/ns/a"], manifest, signature.Digest)
 }
 
 func Test_backupRestore_twoTagsShareOneList(t *testing.T) {

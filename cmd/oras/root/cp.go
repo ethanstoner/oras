@@ -28,6 +28,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
 	"github.com/oras-project/oras-go/v3/content"
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/registry"
 	"github.com/oras-project/oras-go/v3/registry/remote"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
@@ -488,7 +489,8 @@ func doCopy(ctx context.Context, copyHandler status.CopyHandler, src oras.ReadOn
 }
 
 // recursiveCopy copies an artifact and its referrers from one target to another.
-// If the artifact is a manifest list or index, referrers of its manifests are copied as well.
+// If the artifact is a manifest list or index, referrers of its manifests are
+// copied as well, including those of the manifests in nested indexes.
 func recursiveCopy(ctx context.Context, src oras.ReadOnlyGraphTarget, dst oras.Target, dstRef string, root ocispec.Descriptor, opts oras.ExtendedCopyGraphOptions) error {
 	opts, copyRoot, err := prepareCopyOption(ctx, src, dst, root, opts)
 	if err != nil {
@@ -514,7 +516,7 @@ func recursiveCopy(ctx context.Context, src oras.ReadOnlyGraphTarget, dst oras.T
 
 // copyReferrers copies the referrers of root and their referrers, recursively,
 // without root itself. If root is a manifest list or index, referrers of its
-// manifests are copied as well, but the manifests are not.
+// manifests, nested ones included, are copied as well, but the manifests are not.
 func copyReferrers(ctx context.Context, src oras.ReadOnlyGraphTarget, dst oras.Target, root ocispec.Descriptor, opts oras.ExtendedCopyGraphOptions) error {
 	subjects := []ocispec.Descriptor{root}
 	if descriptor.IsIndex(root) {
@@ -526,7 +528,11 @@ func copyReferrers(ctx context.Context, src oras.ReadOnlyGraphTarget, dst oras.T
 		if err := json.Unmarshal(fetched, &index); err != nil {
 			return err
 		}
-		subjects = append(subjects, index.Manifests...)
+		manifests, err := withNestedManifests(ctx, src, index.Manifests)
+		if err != nil {
+			return err
+		}
+		subjects = append(subjects, manifests...)
 	}
 	isSubject := func(desc ocispec.Descriptor) bool {
 		return slices.ContainsFunc(subjects, func(subject ocispec.Descriptor) bool {
@@ -579,6 +585,37 @@ func copyReferrers(ctx context.Context, src oras.ReadOnlyGraphTarget, dst oras.T
 	return nil
 }
 
+// withNestedManifests returns manifests and the manifests of every index nested
+// in them, each once.
+func withNestedManifests(ctx context.Context, src content.Fetcher, manifests []ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+	var all []ocispec.Descriptor
+	seen := make(map[digest.Digest]bool)
+	queue := slices.Clone(manifests)
+	for len(queue) > 0 {
+		desc := queue[0]
+		queue = queue[1:]
+		if seen[desc.Digest] {
+			continue
+		}
+		seen[desc.Digest] = true
+		all = append(all, desc)
+		if !descriptor.IsIndex(desc) {
+			continue
+		}
+		children, err := indexManifests(ctx, src, desc)
+		if errors.Is(err, errdef.ErrNotFound) {
+			// The source may not hold every manifest that an index lists. If
+			// this one is needed, the copy reports it as missing.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		queue = append(queue, children...)
+	}
+	return all, nil
+}
+
 func prepareCopyOption(ctx context.Context, src oras.ReadOnlyGraphTarget, _ oras.Target, root ocispec.Descriptor, opts oras.ExtendedCopyGraphOptions) (oras.ExtendedCopyGraphOptions, ocispec.Descriptor, error) {
 	if root.MediaType != ocispec.MediaTypeImageIndex && root.MediaType != docker.MediaTypeManifestList {
 		return opts, root, nil
@@ -598,7 +635,11 @@ func prepareCopyOption(ctx context.Context, src oras.ReadOnlyGraphTarget, _ oras
 		return opts, root, nil
 	}
 
-	referrers, err := graph.FindPredecessors(ctx, src, index.Manifests, opts)
+	manifests, err := withNestedManifests(ctx, src, index.Manifests)
+	if err != nil {
+		return oras.ExtendedCopyGraphOptions{}, ocispec.Descriptor{}, err
+	}
+	referrers, err := graph.FindPredecessors(ctx, src, manifests, opts)
 	if err != nil {
 		return oras.ExtendedCopyGraphOptions{}, ocispec.Descriptor{}, err
 	}

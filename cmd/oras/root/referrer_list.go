@@ -398,8 +398,8 @@ func findTruncatedSubject(ctx context.Context, src oras.ReadOnlyGraphTarget, tag
 }
 
 // walkReferrerSubjects visits root, the referrers direct reports, and the
-// manifests of root when root is an index. It returns how many distinct
-// referrers direct reported.
+// manifests of root when root is an index, including those of indexes nested in
+// it. It returns how many distinct referrers direct reported.
 func walkReferrerSubjects(ctx context.Context, fetcher content.Fetcher, root ocispec.Descriptor, direct func(context.Context, ocispec.Descriptor) ([]ocispec.Descriptor, error)) (int, error) {
 	type item struct {
 		desc           ocispec.Descriptor
@@ -438,7 +438,7 @@ func walkReferrerSubjects(ctx context.Context, fetcher content.Fetcher, root oci
 			}
 			for _, child := range children {
 				if isReferrerSubject(child) {
-					queue = append(queue, item{desc: child})
+					queue = append(queue, item{desc: child, expandChildren: true})
 				}
 			}
 		}

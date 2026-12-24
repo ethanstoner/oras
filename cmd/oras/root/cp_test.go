@@ -49,6 +49,7 @@ import (
 	"oras.land/oras/cmd/oras/internal/display/status"
 	oerrors "oras.land/oras/cmd/oras/internal/errors"
 	"oras.land/oras/cmd/oras/internal/option"
+	"oras.land/oras/internal/descriptor"
 	"oras.land/oras/internal/manifestutil"
 	"oras.land/oras/internal/testutils"
 )
@@ -2590,6 +2591,98 @@ func Test_copyCmd_referrersOnlyIndex(t *testing.T) {
 			assertExists(t, destination, false, tt.wantSkipped)
 		})
 	}
+}
+
+// Test_copyCmd_nestedIndexReferrers covers an index that lists another index,
+// as oras push --recursive creates for a subdirectory with its own subdirectories.
+func Test_copyCmd_nestedIndexReferrers(t *testing.T) {
+	ctx := context.Background()
+	sourcePath := filepath.Join(t.TempDir(), "source")
+	src, err := oci.New(sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushIndex := func(manifests ...ocispec.Descriptor) ocispec.Descriptor {
+		indexBytes, err := json.Marshal(ocispec.Index{
+			Versioned: specs.Versioned{SchemaVersion: 2},
+			MediaType: ocispec.MediaTypeImageIndex,
+			Manifests: manifests,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, indexBytes)
+		if err := src.Push(ctx, desc, bytes.NewReader(indexBytes)); err != nil {
+			t.Fatal(err)
+		}
+		return desc
+	}
+	manifest, err := oras.PackManifest(ctx, src, oras.PackManifestVersion1_1, "application/vnd.test.artifact", oras.PackManifestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest = descriptor.Plain(manifest)
+	nested := pushIndex(manifest)
+	root := pushIndex(nested)
+	if err := src.Tag(ctx, root, "source"); err != nil {
+		t.Fatal(err)
+	}
+	artifacts := map[string]ocispec.Descriptor{"index": root, "nested index": nested, "manifest": manifest}
+	referrers := map[string]ocispec.Descriptor{
+		"referrer of the nested index":             pushReferrer(t, src, nested, "application/vnd.test.signature"),
+		"referrer of the manifest in nested index": pushReferrer(t, src, manifest, "application/vnd.test.signature"),
+	}
+
+	t.Run("include-referrers", func(t *testing.T) {
+		destinationPath := filepath.Join(t.TempDir(), "destination")
+		cmd := copyCmd()
+		cmd.SetContext(ctx)
+		cmd.SetOut(io.Discard)
+		cmd.SetArgs([]string{"--from-oci-layout", "--to-oci-layout", "--include-referrers", sourcePath + ":source", destinationPath + ":v1"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("copy command failed: %v", err)
+		}
+		destination, err := oci.New(destinationPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertExists(t, destination, true, artifacts)
+		assertExists(t, destination, true, referrers)
+	})
+
+	t.Run("referrers-only", func(t *testing.T) {
+		destination, _ := runReferrersOnlyCopy(t, sourcePath, "")
+		assertExists(t, destination, false, artifacts)
+		assertExists(t, destination, true, referrers)
+	})
+}
+
+func Test_withNestedManifests(t *testing.T) {
+	ctx := context.Background()
+	index := func(blob string) ocispec.Descriptor {
+		return content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, []byte(blob))
+	}
+
+	t.Run("nested index is not in the source", func(t *testing.T) {
+		missing := index(`{"manifests":[]}`)
+		got, err := withNestedManifests(ctx, memory.New(), []ocispec.Descriptor{missing, missing})
+		if err != nil {
+			t.Fatalf("withNestedManifests() error = %v, want nil", err)
+		}
+		if len(got) != 1 || !content.Equal(got[0], missing) {
+			t.Errorf("withNestedManifests() = %v, want [%v]", got, missing)
+		}
+	})
+
+	t.Run("nested index cannot be fetched", func(t *testing.T) {
+		wantErr := errors.New("fetch failed")
+		src := content.FetcherFunc(func(context.Context, ocispec.Descriptor) (io.ReadCloser, error) {
+			return nil, wantErr
+		})
+		if _, err := withNestedManifests(ctx, src, []ocispec.Descriptor{index(`{}`)}); !errors.Is(err, wantErr) {
+			t.Errorf("withNestedManifests() error = %v, want %v", err, wantErr)
+		}
+	})
 }
 
 func Test_copyCmd_referrersOnlyWithoutReferrers(t *testing.T) {
